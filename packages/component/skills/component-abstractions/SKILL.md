@@ -913,6 +913,32 @@ The above example illustrates that sometimes it is not possible to magically han
 
 If the user runs into this specific scenario then they can configure the rules themselves and avoid the error.
 
+### Keep dependencies as narrow as the operation requires
+
+When a component needs to perform an internal lookup or compute a derived value, be careful not to bundle unrelated inputs into the same `pulumi.all(...)` call. If an unrelated input is unknown during preview (for example, a container image reference coming from an image build), tying a lookup to that input forces Pulumi to defer the lookup even when everything the lookup actually needs is already known.
+
+For example, say a container accepts both an `image` and an S3 `credentialSpec` pointing to an existing bucket and key. We might need to look up the bucket or object to read metadata or validate permissions:
+
+**Bad: an unrelated unknown `image` blocks the bucket lookup**
+
+```ts
+const bucketRegion = pulumi
+  .all([container.image, spec.bucketArn, spec.key])
+  .apply(([, bucketArn]) => {
+    const bucketName = bucketNameFromArn(bucketArn);
+    return aws.s3.getBucketOutput({ bucket: bucketName }).bucketRegion;
+  });
+```
+
+**Good: only the inputs the lookup actually needs gate it**
+
+```ts
+const bucketName = bucketNameFromArn(spec.bucketArn);
+const bucket = aws.s3.getBucketOutput({ bucket: bucketName }, { parent: this });
+```
+
+This keeps preview behavior predictable and lets independent operations resolve as early as their own inputs are known.
+
 ## 12. Customization must work before the component is ready
 
 If possible we should try to make sure users don’t get into a situation where they are able to customize/configure resources in a way that leads to a dependency cycle. For example, an ECS Service component might expose the `SecurityGroup` that it creates which then allows the user to do things like add ingress rules to that group:
@@ -960,3 +986,121 @@ The manual option should explain:
 - Any dependencies required for the deployment to succeed (e.g. the security group must be created and passed in as an input to the component)
 
 In addition to any error messages, the limitation should also be documented on the relevant input properties and examples.
+
+### Wire operational prerequisites into the dependency graph
+
+Passing a resource identifier (like an IAM role ARN, security group ID, or target group ARN) to a resource only tells Pulumi that the referenced resource exists, not that its supporting configuration is ready. If a component creates policies, listener rules, or security group rules as separate resources, the main consumer can start deploying before those prerequisites finish creating.
+
+For example, an ECS service can start launching tasks as soon as the cluster, task definition, and target group exist, even if the listener rule or security group ingress/egress rules are still being created. That race can cause initial health checks or task startup to fail. Collect the supporting resources that must exist before the consumer becomes active and pass them in `dependsOn`:
+
+```ts
+const readyDependencies: pulumi.Resource[] = [];
+
+if (rolePolicy) {
+  readyDependencies.push(rolePolicy);
+}
+if (listenerRule) {
+  readyDependencies.push(listenerRule);
+}
+if (egressRule) {
+  readyDependencies.push(egressRule);
+}
+readyDependencies.push(...ingressRules);
+
+const service = new aws.ecs.Service(
+  name,
+  {
+    taskDefinition: taskDefinitionArn,
+    // ...
+  },
+  { parent: this, dependsOn: readyDependencies },
+);
+```
+
+## 14. Design outputs deliberately
+
+Just like inputs, a component's outputs and exposed child properties are part of its public contract. It is tempting to expose every child resource you create "just in case" a user wants it later, but doing so locks you into your internal implementation and makes refactoring painful.
+
+Prefer exposing intentional identifier outputs (such as `serviceArn`, `serviceName`, or `taskDefinitionArn`) that compose cleanly with other components (see [#2](#2-accept-explicit-resource-identifiers-instead-of-resource-references)). Only expose a child resource object when users have a concrete reason to need the resource itself (for example, attaching extra policies to a created IAM role or inspecting resource-specific properties), and keep internal wiring resources (like role policies, listener rules, or target group attachments) private.
+
+Always assign your public properties before calling `this.registerOutputs(...)` so those outputs are published consistently across generated SDKs and stack state.
+
+**Bad: exposing every internal helper and skipping `registerOutputs`**
+
+```ts
+export class FargateService extends pulumi.ComponentResource {
+  public readonly service: aws.ecs.Service;
+  public readonly ingressRules: aws.vpc.SecurityGroupIngressRule[];
+  public readonly listenerRule: aws.lb.ListenerRule;
+
+  constructor(name: string, args: FargateServiceArgs, opts?: pulumi.ComponentResourceOptions) {
+    super('example:ecs:FargateService', name, args, opts);
+    // ...
+    // Missing registerOutputs means outputs are not published cleanly to SDKs.
+  }
+}
+```
+
+**Good: intentional outputs with internal wiring kept private**
+
+```ts
+export class FargateService extends pulumi.ComponentResource {
+  public readonly serviceArn: pulumi.Output<string>;
+  public readonly serviceName: pulumi.Output<string>;
+  public readonly securityGroups: aws.ec2.SecurityGroup[];
+
+  constructor(name: string, args: FargateServiceArgs, opts?: pulumi.ComponentResourceOptions) {
+    super('example:ecs:FargateService', name, args, opts);
+    // ...
+    const service = new aws.ecs.Service(name, serviceArgs, { parent: this, dependsOn: readyDependencies });
+    this.serviceArn = service.arn;
+    this.serviceName = service.name;
+    this.securityGroups = securityGroups;
+
+    this.registerOutputs({
+      serviceArn: this.serviceArn,
+      serviceName: this.serviceName,
+      securityGroups: this.securityGroups,
+    });
+  }
+}
+```
+
+## 15. Treat sensitive inputs as part of the abstraction
+
+When a user passes a Pulumi secret into a component, they expect it to stay secret in stack state, previews, and the underlying cloud service. If the component forwards that secret into a plaintext cloud API field (like an ECS container's `environment` array), it leaks the secret into the cloud provider's API and console even though the user marked it as secret in Pulumi.
+
+If an abstraction accepts inputs that may be secrets, either route secret values to a secure backing mechanism automatically or reject secrets on fields that cannot store them safely with a clear `pulumi.InputPropertyError`. When routing dynamically based on whether an input is a secret, inspect secrecy metadata with `pulumi.isSecret(value)` instead of resolving the value inside an `apply`. That way the component still declares the right secret storage resources during preview even when the secret value itself is unknown.
+
+For example, an ECS task definition can check each environment value with `pulumi.isSecret(value)` and store secret-marked entries in Secrets Manager while keeping plain values in `environment`:
+
+```ts
+const classified = pulumi.isSecret(value).then((isSecret) =>
+  isSecret
+    ? { secret: this.renderManagedEnvironmentSecret(containerName, name, value) }
+    : { environment: { name, value } },
+);
+```
+
+When an abstraction provisions managed secret storage on the user's behalf, it also owns the supporting pieces required for it to work (such as granting retrieval permissions to the execution role and referencing the secret cleanly). And in general, make sure any transformations you apply preserve secrecy (`pulumi.secret(...)` or `Output.apply` without stripping secrets) and never interpolate potentially secret values into resource names, tags, or error messages.
+
+## 16. Design lifecycle behavior beyond the first deployment
+
+Getting the first `pulumi up` to succeed is only part of the design. Components also live through updates, rollbacks, removing optional configuration, and `pulumi destroy`, so you need to design resource identity and cleanup with day-two changes in mind.
+
+### Keep child logical names stable
+
+A child resource's logical name is part of its Pulumi identity. Always derive child logical names from the component's `name` (for example, `${name}-role` or `${name}-ingress-${port}`) rather than hardcoding static names or tying them to values that change on normal updates. Once a component is released, changing a child's logical name forces Pulumi to replace that resource, which can fail or cause downtime (for example, replacing a security group or subnet while resources are still attached), unless you migrate it with `aliases`.
+
+### Plan for updates, removals, and rollbacks
+
+When a component creates generated artifacts or supporting resources that older consumers might still reference during a rolling update or rollback, mutating or deleting them in place can break running workloads.
+
+For example, when an ECS task definition stores a secret environment variable in a component-managed Secrets Manager secret, pinning the container's `valueFrom` to a specific `SecretVersion` (`${arn}:::${versionId}`) prevents an in-place secret rotation from changing what running tasks see mid-rollout. Retaining the secret and its read policy on delete (`retainOnDelete: true`) ensures that if a variable is removed or a deployment rolls back to an older task definition revision, that older revision can still read the secret it expects.
+
+> **Note**: Retaining resources on delete is a deliberate lifecycle tradeoff, not a universal rule. It leaves resources behind in the user's account and requires explicit cleanup when the stack is no longer needed. The important thing is to decide what should happen on update, removal, and destroy intentionally rather than discovering broken rollbacks later.
+
+### Document removal and retention behavior
+
+Whenever removing an input or destroying the component leaves resources behind, alters existing permissions, or requires manual cleanup, document that behavior clearly on the relevant input property so users aren't surprised later.
+
