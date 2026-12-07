@@ -8,8 +8,9 @@ Shared Agent Skills for investigating and maintaining Pulumi providers. The repo
 | --- | --- | --- |
 | [`core`](packages/core) | All Pulumi provider repositories | `adopt-provider-agent-skills`, `triage-provider-issue`, `stage-pulumi-provider-repro` |
 | [`bridged`](packages/bridged) | Bridged provider repositories | Core plus bridge investigation skills and the upstream `pulumi-upgrade-provider` and `upstream-patches` maintenance skills |
+| [`component`](packages/component) | Component provider repositories | Core plus `component-abstractions` |
 
-Native and component packages should be added when there is justified family-specific content to ship. Until then, those repositories can install `core`.
+A native package should be added when there is justified family-specific content to ship. Until then, native provider repositories can install `core`.
 
 The bridged package also depends on the `package-maintenance` skill bundle from [`pulumi/agent-skills`](https://github.com/pulumi/agent-skills/tree/main/package-maintenance) and tracks its `main` branch. APM records the resolved commit in the consumer's lockfile; run `apm update` to advance an existing consumer to a newer upstream commit.
 
@@ -43,7 +44,20 @@ dependencies:
     - pulumi-labs/provider-agent-skills/packages/bridged#v0.1.0
 ```
 
-A native or component provider can install the family-neutral package:
+A component provider can install:
+
+```yaml
+targets:
+  - codex
+  - claude
+  - opencode
+
+dependencies:
+  apm:
+    - pulumi-labs/provider-agent-skills/packages/component#v0.1.0
+```
+
+A native provider can install the family-neutral package:
 
 ```yaml
 targets:
