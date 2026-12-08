@@ -1,0 +1,4 @@
+adopt-provider-agent-skills
+component-abstractions
+stage-pulumi-provider-repro
+triage-provider-issue

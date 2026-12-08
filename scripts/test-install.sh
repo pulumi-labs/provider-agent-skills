@@ -38,5 +38,6 @@ validate_install() {
 
 validate_install core
 validate_install bridged
+validate_install component
 
 echo "Clean APM consumer installs passed."
